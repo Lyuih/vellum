@@ -1,0 +1,26 @@
+[package]
+name = "vellum"
+version = "0.1.0"
+description = "Vellum — Tactile 3D physical-book personal library for comics, novels, and PDFs"
+authors = ["Vellum"]
+edition = "2021"
+
+[lib]
+name = "vellum_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
+walkdir = "2"
+sha2 = "0.10"
+quick-xml = "0.37"
+urlencoding = "2"

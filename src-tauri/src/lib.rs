@@ -1,0 +1,501 @@
+mod db;
+mod formats;
+mod models;
+mod scanner;
+
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use tauri::http::{Method, Request, Response, StatusCode};
+use tauri::{Manager, State};
+
+use crate::db::LibraryDb;
+use crate::formats::comic::{map_comic_pages, read_comic_source_bytes};
+use crate::formats::now_ms;
+use crate::models::{
+    BookOpenPayload, BookPrefsPatch, BookRecord, BookmarkRecord, ImportReport, LibrarySnapshot, PdfMetaSyncPayload,
+};
+use crate::scanner::import_paths_into_library;
+
+pub struct AppState {
+    pub db: Mutex<LibraryDb>,
+    pub library_dir: PathBuf,
+    pub covers_dir: PathBuf,
+}
+
+#[tauri::command]
+fn get_library(state: State<'_, AppState>) -> Result<LibrarySnapshot, String> {
+    let db = state.db.lock().map_err(|_| "db lock poisoned".to_string())?;
+    Ok(LibrarySnapshot {
+        books: db.list_books()?,
+    })
+}
+
+#[tauri::command]
+fn import_paths(paths: Vec<String>, state: State<'_, AppState>) -> Result<(LibrarySnapshot, ImportReport), String> {
+    let db = state.db.lock().map_err(|_| "db lock".to_string())?;
+    let report = import_paths_into_library(&db, &paths, &state.library_dir, &state.covers_dir)?;
+    let books = db.list_books()?;
+    Ok((LibrarySnapshot { books }, report))
+}
+
+#[tauri::command]
+fn remove_book(book_id: String, state: State<'_, AppState>) -> Result<LibrarySnapshot, String> {
+    let db = state.db.lock().map_err(|_| "db lock".to_string())?;
+    let existing = db.get_book(&book_id)?;
+    db.delete_book(&book_id)?;
+
+    // Remove cached cover thumbnail
+    let cover = state.covers_dir.join(format!("{book_id}.jpg"));
+    let _ = std::fs::remove_file(cover);
+
+    // Safely remove Vellum's managed copy inside `library_dir` (never touch external files)
+    if let Some(book) = existing {
+        let managed = Path::new(&book.path);
+        if managed.starts_with(&state.library_dir) {
+            if managed.is_dir() {
+                let _ = std::fs::remove_dir_all(managed);
+            } else if managed.is_file() {
+                let _ = std::fs::remove_file(managed);
+            }
+        }
+    }
+
+    Ok(LibrarySnapshot {
+        books: db.list_books()?,
+    })
+}
+
+#[tauri::command]
+fn open_book(book_id: String, state: State<'_, AppState>) -> Result<BookOpenPayload, String> {
+    let db = state.db.lock().map_err(|_| "db lock".to_string())?;
+    let book = db
+        .get_book(&book_id)?
+        .ok_or_else(|| "Book not found".to_string())?;
+    let sources = db.get_book_sources(&book_id)?;
+    let (pages, _, _) = if !sources.is_empty() && (book.kind == "comic" || book.format == "pdf") {
+        map_comic_pages(&sources, book.rtl)
+    } else {
+        (Vec::new(), Vec::new(), book.spread_offset)
+    };
+    let bookmarks = db.list_bookmarks(&book_id)?;
+    Ok(BookOpenPayload {
+        book,
+        sources,
+        pages,
+        bookmarks,
+    })
+}
+
+#[tauri::command]
+fn update_book_progress(book_id: String, spread: usize, state: State<'_, AppState>) -> Result<(), String> {
+    let db = state.db.lock().map_err(|_| "db lock".to_string())?;
+    db.update_progress(&book_id, spread, now_ms())
+}
+
+#[tauri::command]
+fn update_book_prefs(book_id: String, patch: BookPrefsPatch, state: State<'_, AppState>) -> Result<BookRecord, String> {
+    let db = state.db.lock().map_err(|_| "db lock".to_string())?;
+    db.update_prefs(&book_id, &patch)?
+        .ok_or_else(|| "Book not found".to_string())
+}
+
+#[tauri::command]
+fn toggle_bookmark(book_id: String, spread: usize, label: String, state: State<'_, AppState>) -> Result<Vec<BookmarkRecord>, String> {
+    let db = state.db.lock().map_err(|_| "db lock".to_string())?;
+    db.toggle_bookmark(&book_id, spread, &label, now_ms())
+}
+
+#[tauri::command]
+fn sync_pdf_book_meta(
+    book_id: String,
+    mut meta: PdfMetaSyncPayload,
+    cover_jpeg: Option<Vec<u8>>,
+    state: State<'_, AppState>,
+) -> Result<BookRecord, String> {
+    if let Some(bytes) = cover_jpeg {
+        if !bytes.is_empty() {
+            std::fs::create_dir_all(&state.covers_dir).map_err(|e| format!("create covers dir: {e}"))?;
+            let cover_file = state.covers_dir.join(format!("{book_id}.jpg"));
+            std::fs::write(&cover_file, &bytes).map_err(|e| format!("write pdf cover: {e}"))?;
+            meta.has_cover = true;
+        }
+    }
+    let db = state.db.lock().map_err(|_| "db lock".to_string())?;
+    db.apply_pdf_meta(&book_id, &meta)?
+        .ok_or_else(|| "Book not found".to_string())
+}
+
+fn parse_byte_range(header: &str, total: u64) -> Option<(u64, u64)> {
+    if total == 0 {
+        return None;
+    }
+    let spec = header.trim().strip_prefix("bytes=")?;
+    let first = spec.split(',').next()?.trim();
+    let (start_str, end_str) = first.split_once('-')?;
+    if start_str.is_empty() {
+        let suffix: u64 = end_str.trim().parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total.saturating_sub(suffix);
+        return Some((start, total - 1));
+    }
+    let start: u64 = start_str.trim().parse().ok()?;
+    if start >= total {
+        return None;
+    }
+    let end = if end_str.trim().is_empty() {
+        total - 1
+    } else {
+        end_str.trim().parse::<u64>().ok()?.min(total - 1)
+    };
+    if end < start {
+        return None;
+    }
+    Some((start, end))
+}
+
+fn handle_vellum_protocol(app: &tauri::AppHandle, req: &Request<Vec<u8>>) -> Response<Vec<u8>> {
+    if req.method() == Method::OPTIONS {
+        return Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .header("Access-Control-Allow-Origin", "*")
+            .header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+            .header("Access-Control-Allow-Headers", "Range, Content-Type")
+            .header("Access-Control-Expose-Headers", "Accept-Ranges, Content-Range, Content-Length")
+            .body(Vec::new())
+            .unwrap();
+    }
+
+    let uri = req.uri().to_string();
+    let uri_path = req.uri().path();
+    let stripped = uri
+        .strip_prefix("vellum://localhost/")
+        .or_else(|| uri.strip_prefix("http://vellum.localhost/"))
+        .or_else(|| uri.strip_prefix("https://vellum.localhost/"))
+        .unwrap_or(uri_path);
+    let path_only = stripped.split('?').next().unwrap_or("");
+    let parts: Vec<&str> = path_only.split('/').filter(|s| !s.is_empty()).collect();
+
+    let state = app.state::<AppState>();
+
+    if parts.len() == 2 && parts[0] == "cover" {
+        let book_id = parts[1];
+        let cover_file = state.covers_dir.join(format!("{book_id}.jpg"));
+        if let Ok(bytes) = std::fs::read(&cover_file) {
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header("Content-Type", "image/jpeg")
+                .header("Access-Control-Allow-Origin", "*")
+                .header("Cache-Control", "public, max-age=3600")
+                .body(bytes)
+                .unwrap();
+        }
+    } else if parts.len() == 2 && parts[0] == "file" {
+        let book_id = parts[1];
+        let book_path = {
+            let Ok(db) = state.db.lock() else {
+                return Response::builder().status(StatusCode::INTERNAL_SERVER_ERROR).body(Vec::new()).unwrap();
+            };
+            db.get_book(book_id).ok().flatten().map(|b| b.path)
+        };
+        if let Some(path_str) = book_path {
+            if let Ok(mut file) = File::open(&path_str) {
+                if let Ok(meta) = file.metadata() {
+                    let total = meta.len();
+                    if req.method() == Method::HEAD {
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header("Content-Type", "application/pdf")
+                            .header("Accept-Ranges", "bytes")
+                            .header("Content-Length", total.to_string())
+                            .header("Access-Control-Allow-Origin", "*")
+                            .header("Access-Control-Expose-Headers", "Accept-Ranges, Content-Range, Content-Length")
+                            .body(Vec::new())
+                            .unwrap();
+                    }
+                    if let Some(range_val) = req.headers().get("range").and_then(|v| v.to_str().ok()) {
+                        if let Some((start, end)) = parse_byte_range(range_val, total) {
+                            let len = (end - start + 1) as usize;
+                            let mut buf = vec![0u8; len];
+                            if file.seek(SeekFrom::Start(start)).is_ok() && file.read_exact(&mut buf).is_ok() {
+                                return Response::builder()
+                                    .status(StatusCode::PARTIAL_CONTENT)
+                                    .header("Content-Type", "application/pdf")
+                                    .header("Accept-Ranges", "bytes")
+                                    .header("Content-Range", format!("bytes {start}-{end}/{total}"))
+                                    .header("Content-Length", len.to_string())
+                                    .header("Access-Control-Allow-Origin", "*")
+                                    .header("Access-Control-Expose-Headers", "Accept-Ranges, Content-Range, Content-Length")
+                                    .header("Cache-Control", "private, max-age=3600")
+                                    .body(buf)
+                                    .unwrap();
+                            }
+                        } else {
+                            return Response::builder()
+                                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                                .header("Content-Range", format!("bytes */{total}"))
+                                .header("Access-Control-Allow-Origin", "*")
+                                .body(Vec::new())
+                                .unwrap();
+                        }
+                    }
+                    let mut all = Vec::with_capacity(total as usize);
+                    if file.read_to_end(&mut all).is_ok() {
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header("Content-Type", "application/pdf")
+                            .header("Accept-Ranges", "bytes")
+                            .header("Content-Length", all.len().to_string())
+                            .header("Access-Control-Allow-Origin", "*")
+                            .header("Access-Control-Expose-Headers", "Accept-Ranges, Content-Range, Content-Length")
+                            .header("Cache-Control", "private, max-age=3600")
+                            .body(all)
+                            .unwrap();
+                    }
+                }
+            }
+        }
+    } else if parts.len() == 3 && parts[0] == "page" {
+        let book_id = parts[1];
+        if let Ok(src_idx) = parts[2].parse::<usize>() {
+            let lookup = {
+                let Ok(db) = state.db.lock() else {
+                    return Response::builder().status(StatusCode::INTERNAL_SERVER_ERROR).body(Vec::new()).unwrap();
+                };
+                match (db.get_book(book_id), db.get_book_sources(book_id)) {
+                    (Ok(Some(b)), Ok(srcs)) => srcs.get(src_idx).map(|s| (b, s.name.clone())),
+                    _ => None,
+                }
+            };
+            if let Some((book, src_name)) = lookup {
+                if let Ok((bytes, mime)) = read_comic_source_bytes(&book, &src_name) {
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header("Content-Type", mime)
+                        .header("Access-Control-Allow-Origin", "*")
+                        .header("Cache-Control", "private, max-age=3600")
+                        .body(bytes)
+                        .unwrap();
+                }
+            }
+        }
+    }
+
+    Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .header("Access-Control-Allow-Origin", "*")
+        .body(Vec::new())
+        .unwrap()
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .register_uri_scheme_protocol("vellum", |ctx, req| {
+            handle_vellum_protocol(ctx.app_handle(), &req)
+        })
+        .setup(|app| {
+            let data_dir = app.path().app_data_dir()?;
+            let db_path = data_dir.join("library.sqlite");
+            let library_dir = data_dir.join("library");
+            let covers_dir = data_dir.join("covers");
+            std::fs::create_dir_all(&library_dir)?;
+            std::fs::create_dir_all(&covers_dir)?;
+            let db = LibraryDb::open(&db_path).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            app.manage(AppState {
+                db: Mutex::new(db),
+                library_dir,
+                covers_dir,
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_library,
+            import_paths,
+            remove_book,
+            open_book,
+            update_book_progress,
+            update_book_prefs,
+            toggle_bookmark,
+            sync_pdf_book_meta,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Vellum");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{ImageBuffer, Rgb};
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    fn make_png_bytes(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
+        let img = ImageBuffer::from_fn(w, h, |_x, _y| Rgb(rgb));
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut cursor, image::ImageFormat::Png).unwrap();
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn test_managed_library_import_dedup_and_delete() {
+        let root = std::env::temp_dir().join(format!("vellum_managed_test_{}", now_ms()));
+        let uploads_dir = root.join("user_uploads");
+        let folder_manga = uploads_dir.join("Colorful Comic Vol 02");
+        let managed_lib = root.join("app_data").join("library");
+        let covers_dir = root.join("app_data").join("covers");
+        std::fs::create_dir_all(&folder_manga).unwrap();
+        std::fs::create_dir_all(&managed_lib).unwrap();
+        std::fs::create_dir_all(&covers_dir).unwrap();
+
+        // 1. Create a CBZ without ComicInfo.xml to verify original filename becomes title
+        let cbz_path = uploads_dir.join("星海剑谭 01.cbz");
+        {
+            let file = std::fs::File::create(&cbz_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("00_cover.png", opts).unwrap();
+            zw.write_all(&make_png_bytes(160, 240, [40, 60, 120])).unwrap();
+            zw.start_file("01.png", opts).unwrap();
+            zw.write_all(&make_png_bytes(160, 240, [242, 242, 240])).unwrap();
+            zw.start_file("02.png", opts).unwrap();
+            zw.write_all(&make_png_bytes(160, 240, [240, 240, 238])).unwrap();
+            zw.start_file("03_spread.png", opts).unwrap();
+            zw.write_all(&make_png_bytes(320, 240, [238, 238, 236])).unwrap();
+            zw.finish().unwrap();
+        }
+
+        // 2. Create a loose comic image folder (3 colorful pages)
+        for i in 1..=3 {
+            std::fs::write(folder_manga.join(format!("page_{i:02}.png")), make_png_bytes(160, 240, [220, 60, 80])).unwrap();
+        }
+
+        let db = LibraryDb::open(&root.join("app_data").join("library.sqlite")).unwrap();
+
+        // 3. Import both the CBZ file and the image folder into managed library
+        let rep = import_paths_into_library(
+            &db,
+            &[
+                cbz_path.to_string_lossy().to_string(),
+                folder_manga.to_string_lossy().to_string(),
+            ],
+            &managed_lib,
+            &covers_dir,
+        )
+        .unwrap();
+        assert_eq!(rep.added, 2);
+        assert_eq!(rep.skipped, 0);
+        assert_eq!(rep.failed, 0);
+        assert_eq!(rep.total, 2);
+
+        // 4. Re-importing the exact same CBZ deduplicates cleanly
+        let dup = import_paths_into_library(
+            &db,
+            &[cbz_path.to_string_lossy().to_string()],
+            &managed_lib,
+            &covers_dir,
+        )
+        .unwrap();
+        assert_eq!(dup.added, 0);
+        assert_eq!(dup.skipped, 1);
+
+        // 5. Delete user's original source files — Vellum's managed copies must still read cleanly!
+        std::fs::remove_dir_all(&uploads_dir).unwrap();
+
+        let books = db.list_books().unwrap();
+        let cbz_book = books.iter().find(|b| b.format == "cbz").unwrap();
+        assert_eq!(cbz_book.title, "星海剑谭 01");
+        assert_eq!(cbz_book.file_name, "星海剑谭 01.cbz");
+        assert!(Path::new(&cbz_book.path).starts_with(&managed_lib));
+        let cbz_sources = db.get_book_sources(&cbz_book.id).unwrap();
+        let (raw_bytes, mime) = read_comic_source_bytes(cbz_book, &cbz_sources[3].name).unwrap();
+        assert_eq!(mime, "image/png");
+        assert!(raw_bytes.len() > 64);
+
+        let folder_book = books.iter().find(|b| b.format == "folder").unwrap();
+        assert_eq!(folder_book.title, "Colorful Comic Vol 02");
+        assert!(Path::new(&folder_book.path).starts_with(&managed_lib));
+        let folder_sources = db.get_book_sources(&folder_book.id).unwrap();
+        let (f_bytes, _) = read_comic_source_bytes(folder_book, &folder_sources[0].name).unwrap();
+        assert!(f_bytes.len() > 64);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_pdf_byte_range_and_meta_sync() {
+        assert_eq!(parse_byte_range("bytes=0-1023", 5000), Some((0, 1023)));
+        assert_eq!(parse_byte_range("bytes=4000-9999", 5000), Some((4000, 4999)));
+        assert_eq!(parse_byte_range("bytes=4500-", 5000), Some((4500, 4999)));
+        assert_eq!(parse_byte_range("bytes=-500", 5000), Some((4500, 4999)));
+        assert_eq!(parse_byte_range("bytes=5000-6000", 5000), None);
+
+        let root = std::env::temp_dir().join(format!("vellum_pdf_meta_test_{}", now_ms()));
+        let managed_lib = root.join("library");
+        let covers_dir = root.join("covers");
+        std::fs::create_dir_all(&managed_lib).unwrap();
+        std::fs::create_dir_all(&covers_dir).unwrap();
+
+        let src_pdf = root.join("电锯人 01.pdf");
+        std::fs::write(&src_pdf, b"%PDF-1.7\n%mock comic pdf bytes\n").unwrap();
+
+        let db = LibraryDb::open(&root.join("library.sqlite")).unwrap();
+        let rep = import_paths_into_library(
+            &db,
+            &[src_pdf.to_string_lossy().to_string()],
+            &managed_lib,
+            &covers_dir,
+        )
+        .unwrap();
+        assert_eq!(rep.added, 1);
+
+        let initial = db.list_books().unwrap().pop().unwrap();
+        assert_eq!(initial.format, "pdf");
+        assert!(initial.fingerprint.starts_with("pdf-pending:"));
+
+        let updated = db
+            .apply_pdf_meta(
+                &initial.id,
+                &PdfMetaSyncPayload {
+                    kind: "comic".into(),
+                    title: Some("电锯人 01".into()),
+                    author: Some("藤本树".into()),
+                    page_count: 4,
+                    aspect: 0.7,
+                    rtl: true,
+                    spread_offset: 2,
+                    form: "paperback".into(),
+                    paper_type: "news".into(),
+                    cover_color: "#442228".into(),
+                    has_cover: true,
+                    fingerprint: "pdf-v2:3:31".into(),
+                    sources: vec![
+                        crate::models::ComicSource { name: "pdf:1".into(), w: 700, h: 1000, wide: false, cover_wide: false },
+                        crate::models::ComicSource { name: "pdf:2".into(), w: 1400, h: 1000, wide: true, cover_wide: false },
+                        crate::models::ComicSource { name: "pdf:3".into(), w: 700, h: 1000, wide: false, cover_wide: false },
+                    ],
+                    outline: vec![crate::models::OutlineItem { title: "第 1 话".into(), page: 2, depth: 0 }],
+                },
+            )
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(updated.kind, "comic");
+        assert_eq!(updated.form, "paperback");
+        assert_eq!(updated.rtl, true);
+        assert_eq!(updated.page_count, 4);
+        assert_eq!(updated.outline.len(), 1);
+        let srcs = db.get_book_sources(&updated.id).unwrap();
+        assert_eq!(srcs.len(), 3);
+        let (pages, _, _) = map_comic_pages(&srcs, updated.rtl);
+        assert_eq!(pages.len(), 4);
+        assert_eq!(pages[1].crop, "right");
+        assert_eq!(pages[2].crop, "left");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

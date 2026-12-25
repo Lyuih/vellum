@@ -1,0 +1,18 @@
+# Dependencies & generated assets
+node_modules/
+public/pdfjs/
+dist/
+
+# Rust / Tauri build artifacts
+src-tauri/target/
+src-tauri/gen/
+
+# Logs & OS clutter
+*.log
+.DS_Store
+Thumbs.db
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.vscode/
+.idea/
