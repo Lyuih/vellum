@@ -692,6 +692,53 @@ body,
   border-color: var(--accent);
 }
 
+.typo-popover {
+  width: 288px;
+}
+
+.typo-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.typo-label {
+  font-size: 12px;
+  color: var(--ink-muted);
+  flex-shrink: 0;
+}
+
+.typo-seg {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 5px;
+  flex: 1;
+}
+
+.typo-chip {
+  height: 30px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.typo-chip:hover {
+  background: var(--hover);
+}
+
+.typo-chip.active {
+  background: var(--active);
+  border-color: var(--accent);
+  font-weight: 600;
+}
+
 /* ==================== Side Drawers ==================== */
 .drawer {
   position: fixed;

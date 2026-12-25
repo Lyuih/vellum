@@ -110,6 +110,34 @@ pub struct PdfMetaSyncPayload {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct EpubSpineDoc {
+    pub path: String,
+    pub html: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpubTocEntry {
+    pub title: String,
+    pub href: String,
+    pub fragment: String,
+    pub depth: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpubNovelBundle {
+    pub title: String,
+    pub author: String,
+    pub page_dir: String,
+    pub cover_path: Option<String>,
+    pub spine_docs: Vec<EpubSpineDoc>,
+    pub toc: Vec<EpubTocEntry>,
+    pub image_dims: std::collections::HashMap<String, [u32; 2]>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ImportReport {
     pub added: usize,
     pub skipped: usize,

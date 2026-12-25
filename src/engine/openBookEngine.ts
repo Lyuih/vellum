@@ -1,9 +1,16 @@
 import * as THREE from 'three';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
-import type { BookOpenPayload, BookRecord, ComicPageSpec, PaperType } from '../types';
-import { isTauriRuntime, pageAssetUrl, pdfFileUrl } from '../api/bridge';
+import type { BookOpenPayload, BookRecord, ComicPageSpec, NovelTypo, OutlineItem, PaperType } from '../types';
+import { bookAssetUrl, isTauriRuntime, loadEpubNovel, pageAssetUrl, pdfFileUrl } from '../api/bridge';
 import { computeBookDims, type BookPhysicalDims } from './bookMesh';
 import { ARC_POINTS, ARC_SEGMENTS, ARC_STATIONS, BookCurve, STACK_LAYERS } from './bookCurve';
+import {
+  decodeNovelBytes,
+  NovelDocument,
+  parseEpubNovelChapters,
+  parseTextNovelChapters,
+} from './novelEngine';
+import { loadSavedNovelTypo, normalizeNovelTypo, saveNovelTypo } from './novelTypeset';
 import { closePdfDocument, openPdfDocument, renderPdfPageToCanvas } from './pdfEngine';
 import {
   AUTO_RELEASE_TAU,
@@ -332,13 +339,22 @@ export class OpenBookEngine {
   private sessionToken = 0;
   private pdfDoc: PDFDocumentProxy | null = null;
   private pdfDocPromise: Promise<PDFDocumentProxy | null> | null = null;
+  private novelDoc: NovelDocument | null = null;
+  private novelDocPromise: Promise<NovelDocument | null> | null = null;
+  private novelTypo: NovelTypo = loadSavedNovelTypo();
 
   private onStateChange?: (st: ReaderViewState) => void;
   private onDirty?: () => void;
+  private onNovelPaginated?: (bookId: string, pageCount: number, outline: OutlineItem[]) => void;
 
-  constructor(opts: { onStateChange?: (st: ReaderViewState) => void; onDirty?: () => void }) {
+  constructor(opts: {
+    onStateChange?: (st: ReaderViewState) => void;
+    onDirty?: () => void;
+    onNovelPaginated?: (bookId: string, pageCount: number, outline: OutlineItem[]) => void;
+  }) {
     this.onStateChange = opts.onStateChange;
     this.onDirty = opts.onDirty;
+    this.onNovelPaginated = opts.onNovelPaginated;
     this.group.visible = false;
 
     this.sharedLight = createSharedLightUniforms();
@@ -537,9 +553,121 @@ export class OpenBookEngine {
     return p;
   }
 
+  private destroyNovelDoc() {
+    this.novelDocPromise = null;
+    if (this.novelDoc) {
+      this.novelDoc.destroy();
+      this.novelDoc = null;
+    }
+  }
+
+  private async ensureNovelDoc(): Promise<NovelDocument | null> {
+    if (!this.payload || this.payload.book.kind !== 'novel') return null;
+    if (this.novelDoc) return this.novelDoc;
+    if (this.novelDocPromise) return this.novelDocPromise;
+    const token = this.sessionToken;
+    const book = this.payload.book;
+
+    const loadTask = (async (): Promise<NovelDocument | null> => {
+      try {
+        let doc: NovelDocument;
+        if (book.format === 'epub') {
+          const bundle = await loadEpubNovel(book.id);
+          const { chapters, toc, imageAspects } = parseEpubNovelChapters(bundle);
+          doc = new NovelDocument({
+            chapters,
+            toc,
+            bookTitle: book.title || bundle.title,
+            aspect: book.aspect || 0.68,
+            typo: this.novelTypo,
+            imageAspects,
+            assetUrlFor: (entry) => bookAssetUrl(book.id, entry),
+          });
+        } else {
+          const url = pdfFileUrl(book.id);
+          if (!url) return null;
+          const res = await fetch(url);
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const text = decodeNovelBytes(await res.arrayBuffer());
+          const { chapters, toc } = parseTextNovelChapters(text, book.title, book.format === 'md');
+          doc = new NovelDocument({
+            chapters,
+            toc,
+            bookTitle: book.title,
+            aspect: book.aspect || 0.68,
+            typo: this.novelTypo,
+          });
+        }
+
+        if (token !== this.sessionToken || !this.payload) {
+          doc.destroy();
+          return null;
+        }
+        this.novelDoc = doc;
+
+        const b = this.payload.book;
+        const pageCountChanged = b.pageCount !== doc.numPages;
+        b.pageCount = doc.numPages;
+        b.outline = doc.outline;
+        this.leaves = leavesCount(b.pageCount, b.spreadOffset);
+        const maxR = maxLogicalSpread(b.pageCount, b.spreadOffset);
+        this.physS = physSpread(Math.min(maxR, Math.max(0, b.currentSpread)), this.leaves, b.rtl);
+
+        if (pageCountChanged) {
+          this.applyBookAppearance();
+        }
+        this.layoutStaticGeometry();
+        this.refreshSpreadTextures();
+        this.emitState();
+        this.onNovelPaginated?.(b.id, doc.numPages, doc.outline);
+        this.onDirty?.();
+        return doc;
+      } catch (err) {
+        console.error('[Vellum] Failed to load novel:', err);
+        if (token === this.sessionToken) this.novelDocPromise = null;
+        return null;
+      }
+    })();
+
+    this.novelDocPromise = loadTask;
+    return loadTask;
+  }
+
+  /** Reflow the active novel with new typography settings while preserving exact paragraph reading position! */
+  setNovelTypo(patch: Partial<NovelTypo>) {
+    this.novelTypo = normalizeNovelTypo({ ...this.novelTypo, ...patch });
+    saveNovelTypo(this.novelTypo);
+    if (!this.payload || this.payload.book.kind !== 'novel' || !this.novelDoc) return;
+
+    const book = this.payload.book;
+    const curLogical = logSpread(this.effectivePhysS(), this.leaves, book.rtl);
+    const curPage = primaryPageAtLogical(book.spreadOffset, book.pageCount, curLogical);
+    const anchor = this.novelDoc.anchorOfPage(curPage);
+
+    this.novelDoc.reflow(this.novelTypo, book.aspect || 0.68);
+    const nextPage = this.novelDoc.pageOfAnchor(anchor);
+
+    book.pageCount = this.novelDoc.numPages;
+    book.outline = this.novelDoc.outline;
+    this.leaves = leavesCount(book.pageCount, book.spreadOffset);
+    const maxR = maxLogicalSpread(book.pageCount, book.spreadOffset);
+    const nextLogical = Math.min(maxR, logicalSpreadForPage(book.spreadOffset, nextPage));
+    this.physS = physSpread(nextLogical, this.leaves, book.rtl);
+
+    this.resetAirAndHover();
+    this.clearTextureCache();
+    this.applyBookAppearance();
+    this.layoutStaticGeometry();
+    this.refreshSpreadTextures();
+    this.emitState();
+    this.onNovelPaginated?.(book.id, book.pageCount, book.outline);
+    this.onDirty?.();
+  }
+
   open(payload: BookOpenPayload, animateOpen = true) {
     this.clearCaches();
     this.destroyPdfDoc();
+    this.destroyNovelDoc();
     this.sessionToken++;
     this.payload = { ...payload, book: { ...payload.book } };
     this.rebuildComicPageList();
@@ -562,6 +690,7 @@ export class OpenBookEngine {
   close() {
     this.sessionToken++;
     this.destroyPdfDoc();
+    this.destroyNovelDoc();
     this.resetAirAndHover();
     this.group.visible = false;
     this.payload = null;
@@ -1612,6 +1741,13 @@ export class OpenBookEngine {
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, w, h);
 
+    if (book.kind === 'novel') {
+      const doc = await this.ensureNovelDoc();
+      if (doc) {
+        return doc.renderPage(pageNum, w, h);
+      }
+    }
+
     if (book.format === 'pdf' && isTauriRuntime()) {
       const doc = await this.ensurePdfDoc();
       if (doc) {
@@ -1713,6 +1849,7 @@ export class OpenBookEngine {
 
   dispose() {
     this.destroyPdfDoc();
+    this.destroyNovelDoc();
     this.clearCaches();
     this.blankTex.dispose();
     this.shadowTex.dispose();

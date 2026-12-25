@@ -4,8 +4,10 @@ import type {
   BookRecord,
   BookmarkRecord,
   ComicPageSpec,
+  EpubNovelBundle,
   ImportReport,
   LibrarySnapshot,
+  OutlineItem,
   PdfMetaSyncPayload,
 } from '../types';
 
@@ -29,12 +31,48 @@ export function pageAssetUrl(bookId: string, srcIndex: number): string {
     : `vellum://localhost/page/${encodeURIComponent(bookId)}/${srcIndex}`;
 }
 
-/** Stream managed PDF bytes (with HTTP Range 206 support) from Rust `vellum://` protocol. */
+/** Stream managed book bytes (PDF / TXT / MD / EPUB, with HTTP Range 206 support) from Rust `vellum://` protocol. */
 export function pdfFileUrl(bookId: string): string {
   if (!isTauriRuntime()) return '';
   return isWindows
     ? `http://vellum.localhost/file/${encodeURIComponent(bookId)}`
     : `vellum://localhost/file/${encodeURIComponent(bookId)}`;
+}
+
+/** Stream an internal EPUB illustration asset directly from the managed archive. */
+export function bookAssetUrl(bookId: string, entryPath: string): string {
+  if (!isTauriRuntime()) return '';
+  const encoded = entryPath
+    .split('/')
+    .map((s) => encodeURIComponent(s))
+    .join('/');
+  return isWindows
+    ? `http://vellum.localhost/asset/${encodeURIComponent(bookId)}/${encoded}`
+    : `vellum://localhost/asset/${encodeURIComponent(bookId)}/${encoded}`;
+}
+
+export async function loadEpubNovel(bookId: string): Promise<EpubNovelBundle> {
+  if (!isTauriRuntime()) return getDemoNovelBundle(bookId);
+  const { invoke } = await import('@tauri-apps/api/core');
+  return invoke<EpubNovelBundle>('load_epub_novel', { bookId });
+}
+
+export async function syncNovelPagination(
+  bookId: string,
+  pageCount: number,
+  outline: OutlineItem[],
+): Promise<BookRecord | null> {
+  if (!isTauriRuntime()) {
+    const b = demoState.books.find((x) => x.id === bookId);
+    if (b) {
+      b.pageCount = pageCount;
+      b.outline = outline;
+      return { ...b };
+    }
+    return null;
+  }
+  const { invoke } = await import('@tauri-apps/api/core');
+  return invoke<BookRecord>('sync_novel_pagination', { bookId, pageCount, outline });
 }
 
 export async function syncPdfBookMeta(
@@ -407,5 +445,45 @@ function openDemoBook(bookId: string): BookOpenPayload {
     sources,
     pages,
     bookmarks: [...(demoBookmarks.get(bookId) || [])],
+  };
+}
+
+function getDemoNovelBundle(bookId: string): EpubNovelBundle {
+  const b = demoState.books.find((x) => x.id === bookId);
+  return {
+    title: b?.title || '银灯书肆录',
+    author: b?.author || '林深',
+    pageDir: 'ltr',
+    coverPath: null,
+    spineDocs: [
+      {
+        path: 'text/ch1.xhtml',
+        html: `<html><body>
+<h1>第一章 雨夜书灯</h1>
+<p>深秋的细雨敲打在青瓦檐角，顺着铜铃滴落成一线微弱的水声。老城南巷尽头的旧书铺早已卸下半扇木门，只有橱窗里那盏黄铜台灯还亮着，在湿漉漉的石板路上铺开一方暖黄的光晕。</p>
+<p>店主沈砚合上手中的修书骨刀，端起微凉的焙茶轻啜一口。案头摊着一本民国年间影印的线装书，书脊早已被岁月磨出柔和的毛边，翻开时能闻见淡淡的松烟墨与陈年樟木气息。</p>
+<blockquote>「凡善本者，不在装潢之奢华，而在纸墨相安、开卷如晤故人。」</blockquote>
+<p>门轴忽然咿呀一响，风裹着潮湿的梧桐叶卷入半尺。来人收起油纸伞，抖落肩头水珠，低声问道：「老板，听说你这里收过一套残缺的《星海测绘志》？」</p>
+<p>沈砚抬眼打量这位不速之客。对方手里提着一只旧牛皮公文包，指节修长，袖口沾着一点铅灰，像是常年与旧档案、石印版画打交道的人。他微微颔首，起身走往里间高逾丈余的橡木书架。</p>
+<hr/>
+<p>书架第三层最深处，静静立着三册深青布面精装本。抽出其中第一册时，相邻的书页发出极轻的沙沙摩擦声，如同旧纸在暗处轻轻呼吸。灯光斜照在米黄轻型纸上，纤细的植物纤维纹理与淡淡的背透墨影清晰可见。</p>
+<p>「正是这一套。」来人接过书，指腹沿书口缓缓划过，神情竟有几分动容，「我找了整整七年，没想到它一直安安静静地睡在这条巷子里。」</p>
+</body></html>`,
+      },
+      {
+        path: 'text/ch2.xhtml',
+        html: `<html><body>
+<h1>第二章 旧纸余温</h1>
+<p>翌日清晨，雨歇云开。斜斜的日光透过高窗洒在长桌上，把摊开的书页照得温润如玉。书脊内侧形成一道柔和的弧谷，纸页自然垂落，边缘层层叠叠如同微风吹皱的细浪。</p>
+<p>沈砚将昨晚留下的书签夹在第三十七页，又在笔记簿里记下纸张克重与装帧年份。对他而言，每一本书都不是冰冷的数据，而是带着温度、重量、气味与翻页声响的器物。</p>
+<p>窗外有早班电车叮当作响地驶过，书肆里的钟摆不紧不慢地摇曳。新的一天，就在翻开书页的那一声轻响里开始了。</p>
+</body></html>`,
+      },
+    ],
+    toc: [
+      { title: '第一章 雨夜书灯', href: 'text/ch1.xhtml', fragment: '', depth: 0 },
+      { title: '第二章 旧纸余温', href: 'text/ch2.xhtml', fragment: '', depth: 0 },
+    ],
+    imageDims: {},
   };
 }

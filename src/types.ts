@@ -93,6 +93,37 @@ export interface PdfMetaSyncPayload {
   outline: OutlineItem[];
 }
 
+export type NovelFontKey = 'serif' | 'kaiti' | 'sans';
+
+export interface NovelTypo {
+  font: NovelFontKey;
+  size: number; // 0.78 .. 1.42
+  leading: number; // 1.4 .. 1.95
+  margin: number; // 0.78 .. 1.32
+}
+
+export interface EpubSpineDoc {
+  path: string;
+  html: string;
+}
+
+export interface EpubTocEntry {
+  title: string;
+  href: string;
+  fragment: string;
+  depth: number;
+}
+
+export interface EpubNovelBundle {
+  title: string;
+  author: string;
+  pageDir: string;
+  coverPath: string | null;
+  spineDocs: EpubSpineDoc[];
+  toc: EpubTocEntry[];
+  imageDims: Record<string, [number, number]>;
+}
+
 export interface ImportReport {
   added: number;
   skipped: number;

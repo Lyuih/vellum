@@ -12,9 +12,11 @@ use tauri::{Manager, State};
 
 use crate::db::LibraryDb;
 use crate::formats::comic::{map_comic_pages, read_comic_source_bytes};
+use crate::formats::epub::{load_epub_novel_bundle, read_epub_asset_bytes};
 use crate::formats::now_ms;
 use crate::models::{
-    BookOpenPayload, BookPrefsPatch, BookRecord, BookmarkRecord, ImportReport, LibrarySnapshot, PdfMetaSyncPayload,
+    BookOpenPayload, BookPrefsPatch, BookRecord, BookmarkRecord, EpubNovelBundle, ImportReport, LibrarySnapshot,
+    OutlineItem, PdfMetaSyncPayload,
 };
 use crate::scanner::import_paths_into_library;
 
@@ -127,6 +129,29 @@ fn sync_pdf_book_meta(
         .ok_or_else(|| "Book not found".to_string())
 }
 
+#[tauri::command]
+fn load_epub_novel(book_id: String, state: State<'_, AppState>) -> Result<EpubNovelBundle, String> {
+    let book_path = {
+        let db = state.db.lock().map_err(|_| "db lock".to_string())?;
+        db.get_book(&book_id)?
+            .ok_or_else(|| "Book not found".to_string())?
+            .path
+    };
+    load_epub_novel_bundle(Path::new(&book_path))
+}
+
+#[tauri::command]
+fn sync_novel_pagination(
+    book_id: String,
+    page_count: usize,
+    outline: Vec<OutlineItem>,
+    state: State<'_, AppState>,
+) -> Result<BookRecord, String> {
+    let db = state.db.lock().map_err(|_| "db lock".to_string())?;
+    db.update_novel_pagination(&book_id, page_count, &outline)?
+        .ok_or_else(|| "Book not found".to_string())
+}
+
 fn parse_byte_range(header: &str, total: u64) -> Option<(u64, u64)> {
     if total == 0 {
         return None;
@@ -195,20 +220,27 @@ fn handle_vellum_protocol(app: &tauri::AppHandle, req: &Request<Vec<u8>>) -> Res
         }
     } else if parts.len() == 2 && parts[0] == "file" {
         let book_id = parts[1];
-        let book_path = {
+        let book_info = {
             let Ok(db) = state.db.lock() else {
                 return Response::builder().status(StatusCode::INTERNAL_SERVER_ERROR).body(Vec::new()).unwrap();
             };
-            db.get_book(book_id).ok().flatten().map(|b| b.path)
+            db.get_book(book_id).ok().flatten().map(|b| (b.path, b.format))
         };
-        if let Some(path_str) = book_path {
+        if let Some((path_str, fmt)) = book_info {
+            let content_type = match fmt.as_str() {
+                "pdf" => "application/pdf",
+                "epub" => "application/epub+zip",
+                "md" => "text/markdown; charset=utf-8",
+                "txt" => "text/plain; charset=utf-8",
+                _ => "application/octet-stream",
+            };
             if let Ok(mut file) = File::open(&path_str) {
                 if let Ok(meta) = file.metadata() {
                     let total = meta.len();
                     if req.method() == Method::HEAD {
                         return Response::builder()
                             .status(StatusCode::OK)
-                            .header("Content-Type", "application/pdf")
+                            .header("Content-Type", content_type)
                             .header("Accept-Ranges", "bytes")
                             .header("Content-Length", total.to_string())
                             .header("Access-Control-Allow-Origin", "*")
@@ -223,7 +255,7 @@ fn handle_vellum_protocol(app: &tauri::AppHandle, req: &Request<Vec<u8>>) -> Res
                             if file.seek(SeekFrom::Start(start)).is_ok() && file.read_exact(&mut buf).is_ok() {
                                 return Response::builder()
                                     .status(StatusCode::PARTIAL_CONTENT)
-                                    .header("Content-Type", "application/pdf")
+                                    .header("Content-Type", content_type)
                                     .header("Accept-Ranges", "bytes")
                                     .header("Content-Range", format!("bytes {start}-{end}/{total}"))
                                     .header("Content-Length", len.to_string())
@@ -246,7 +278,7 @@ fn handle_vellum_protocol(app: &tauri::AppHandle, req: &Request<Vec<u8>>) -> Res
                     if file.read_to_end(&mut all).is_ok() {
                         return Response::builder()
                             .status(StatusCode::OK)
-                            .header("Content-Type", "application/pdf")
+                            .header("Content-Type", content_type)
                             .header("Accept-Ranges", "bytes")
                             .header("Content-Length", all.len().to_string())
                             .header("Access-Control-Allow-Origin", "*")
@@ -256,6 +288,29 @@ fn handle_vellum_protocol(app: &tauri::AppHandle, req: &Request<Vec<u8>>) -> Res
                             .unwrap();
                     }
                 }
+            }
+        }
+    } else if parts.len() >= 3 && parts[0] == "asset" {
+        let book_id = parts[1];
+        let encoded_entry = parts[2..].join("/");
+        let entry_path = urlencoding::decode(&encoded_entry)
+            .map(|s| s.into_owned())
+            .unwrap_or(encoded_entry);
+        let book_path = {
+            let Ok(db) = state.db.lock() else {
+                return Response::builder().status(StatusCode::INTERNAL_SERVER_ERROR).body(Vec::new()).unwrap();
+            };
+            db.get_book(book_id).ok().flatten().map(|b| b.path)
+        };
+        if let Some(path_str) = book_path {
+            if let Ok((bytes, mime)) = read_epub_asset_bytes(Path::new(&path_str), &entry_path) {
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header("Content-Type", mime)
+                    .header("Access-Control-Allow-Origin", "*")
+                    .header("Cache-Control", "private, max-age=3600")
+                    .body(bytes)
+                    .unwrap();
             }
         }
     } else if parts.len() == 3 && parts[0] == "page" {
@@ -322,6 +377,8 @@ pub fn run() {
             update_book_prefs,
             toggle_bookmark,
             sync_pdf_book_meta,
+            load_epub_novel,
+            sync_novel_pagination,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Vellum");
@@ -495,6 +552,103 @@ mod tests {
         assert_eq!(pages.len(), 4);
         assert_eq!(pages[1].crop, "right");
         assert_eq!(pages[2].crop, "left");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_novel_epub_paired_tags_toc_and_assets() {
+        let root = std::env::temp_dir().join(format!("vellum_epub_novel_test_{}", now_ms()));
+        let managed_lib = root.join("library");
+        let covers_dir = root.join("covers");
+        std::fs::create_dir_all(&managed_lib).unwrap();
+        std::fs::create_dir_all(&covers_dir).unwrap();
+
+        let epub_path = root.join("测试小说.epub");
+        {
+            let file = std::fs::File::create(&epub_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("META-INF/container.xml", opts).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"></rootfile></rootfiles></container>"#,
+            )
+            .unwrap();
+            // Intentionally use paired `<item></item>` & `<itemref></itemref>` (non-self-closing!)
+            zw.start_file("OEBPS/content.opf", opts).unwrap();
+            zw.write_all(
+                r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/opf" version="2.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>银灯书肆录</dc:title>
+    <dc:creator>林深</dc:creator>
+    <meta name="cover" content="cov"></meta>
+  </metadata>
+  <manifest>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"></item>
+    <item id="cov" href="images/cover.png" media-type="image/png"></item>
+    <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"></item>
+    <item id="ch2" href="text/ch2.xhtml" media-type="application/xhtml+xml"></item>
+  </manifest>
+  <spine toc="ncx">
+    <itemref idref="ch1"></itemref>
+    <itemref idref="ch2"></itemref>
+  </spine>
+</package>"#.as_bytes(),
+            )
+            .unwrap();
+            zw.start_file("OEBPS/toc.ncx", opts).unwrap();
+            zw.write_all(
+                r#"<?xml version="1.0" encoding="utf-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <navMap>
+    <navPoint id="np1" playOrder="1"><navLabel><text>第一章 雨夜书灯</text></navLabel><content src="text/ch1.xhtml"/></navPoint>
+    <navPoint id="np2" playOrder="2"><navLabel><text>第二章 旧纸余温</text></navLabel><content src="text/ch2.xhtml"/></navPoint>
+  </navMap>
+</ncx>"#.as_bytes(),
+            )
+            .unwrap();
+            zw.start_file("OEBPS/images/cover.png", opts).unwrap();
+            zw.write_all(&make_png_bytes(180, 260, [48, 86, 72])).unwrap();
+            zw.start_file("OEBPS/text/ch1.xhtml", opts).unwrap();
+            zw.write_all(
+                "<html><body><h1>第一章 雨夜书灯</h1><p>秋雨落了一整夜，巷口旧书铺的铜铃在风里轻轻作响。店主拨亮案头黄铜台灯，摊开一本泛黄的线装笔记本，纸页间透出淡淡的松烟与旧木气息。</p><img src=\"../images/cover.png\"/></body></html>".as_bytes(),
+            )
+            .unwrap();
+            zw.start_file("OEBPS/text/ch2.xhtml", opts).unwrap();
+            zw.write_all(
+                "<html><body><h1>第二章 旧纸余温</h1><p>清晨雾气未散，书架顶层的银色灰尘在斜射进来的日光里缓缓漂浮。他用指腹摩挲着书脊布面，翻开折角的那一页。</p></body></html>".as_bytes(),
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+
+        let db = LibraryDb::open(&root.join("library.sqlite")).unwrap();
+        let rep = import_paths_into_library(
+            &db,
+            &[epub_path.to_string_lossy().to_string()],
+            &managed_lib,
+            &covers_dir,
+        )
+        .unwrap();
+        assert_eq!(rep.added, 1);
+
+        let book = db.list_books().unwrap().pop().unwrap();
+        assert_eq!(book.kind, "novel");
+        assert_eq!(book.title, "银灯书肆录");
+        assert_eq!(book.author, "林深");
+        assert!(book.has_cover);
+
+        let bundle = load_epub_novel_bundle(Path::new(&book.path)).unwrap();
+        assert_eq!(bundle.spine_docs.len(), 2);
+        assert_eq!(bundle.toc.len(), 2);
+        assert_eq!(bundle.toc[0].title, "第一章 雨夜书灯");
+        assert_eq!(bundle.toc[0].href, "OEBPS/text/ch1.xhtml");
+        assert_eq!(bundle.image_dims.get("OEBPS/images/cover.png"), Some(&[180, 260]));
+
+        let (asset_bytes, mime) = read_epub_asset_bytes(Path::new(&book.path), "OEBPS/images/cover.png").unwrap();
+        assert_eq!(mime, "image/png");
+        assert!(asset_bytes.len() > 64);
 
         let _ = std::fs::remove_dir_all(&root);
     }

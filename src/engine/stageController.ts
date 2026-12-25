@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { BookOpenPayload, BookRecord, LightMood } from '../types';
+import type { BookOpenPayload, BookRecord, LightMood, OutlineItem } from '../types';
 import { coverAssetUrl } from '../api/bridge';
 import { createShelfBookRig, type ShelfBookRig } from './bookMesh';
 import { OpenBookEngine, type ReaderViewState } from './openBookEngine';
@@ -14,6 +14,7 @@ export interface StageCallbacks {
   onSelectBook: (book: BookRecord | null) => void;
   onRequestOpenBook: (book: BookRecord) => void;
   onReaderState: (state: ReaderViewState | null) => void;
+  onNovelPaginated?: (bookId: string, pageCount: number, outline: OutlineItem[]) => void;
   onLoupeSample?: (hit: { side: 'left' | 'right'; u: number; v: number; clientX: number; clientY: number } | null) => void;
 }
 
@@ -242,6 +243,7 @@ export class StageController {
     this.openBook = new OpenBookEngine({
       onStateChange: (st) => this.cb.onReaderState({ ...st, zoom: this.zoomTarget }),
       onDirty: () => this.invalidate(),
+      onNovelPaginated: (bookId, pageCount, outline) => this.cb.onNovelPaginated?.(bookId, pageCount, outline),
     });
     this.scene.add(this.openBook.group);
 

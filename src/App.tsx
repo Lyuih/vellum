@@ -7,6 +7,7 @@ import type {
   ImportReport,
   KindFilter,
   LightMood,
+  NovelTypo,
 } from './types';
 import {
   getLibrary,
@@ -18,11 +19,13 @@ import {
   pickAndUploadFolder,
   removeBook,
   subscribeDragDrop,
+  syncNovelPagination,
   syncPdfBookMeta,
   toggleBookmark,
   updateBookPrefs,
   updateBookProgress,
 } from './api/bridge';
+import { loadSavedNovelTypo, normalizeNovelTypo } from './engine/novelTypeset';
 import { analyzePdfBook, needsPdfAnalysis } from './engine/pdfEngine';
 import { StageController } from './engine/stageController';
 import type { ReaderViewState } from './engine/openBookEngine';
@@ -80,6 +83,7 @@ export const App: React.FC = () => {
   const [chromeQuiet, setChromeQuiet] = useState(false);
   const [importing, setImporting] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [novelTypo, setNovelTypo] = useState<NovelTypo>(() => loadSavedNovelTypo());
   const chromeTimerRef = useRef<number | null>(null);
   const pdfJobsRef = useRef<Map<string, Promise<BookRecord | null>>>(new Map());
 
@@ -213,6 +217,13 @@ export const App: React.FC = () => {
       },
       onReaderState: (st) => {
         setReaderState(st);
+      },
+      onNovelPaginated: (bookId, pageCount, outline) => {
+        setBooks((prev) => prev.map((b) => (b.id === bookId ? { ...b, pageCount, outline } : b)));
+        setActivePayload((prev) =>
+          prev && prev.book.id === bookId ? { ...prev, book: { ...prev.book, pageCount, outline } } : prev,
+        );
+        void syncNovelPagination(bookId, pageCount, outline).catch(() => {});
       },
       onLoupeSample: (hit) => {
         if (!hit) {
@@ -718,6 +729,11 @@ export const App: React.FC = () => {
           book={activeBook}
           state={readerState}
           loupeOn={loupeOn}
+          novelTypo={novelTypo}
+          onChangeNovelTypo={(patch) => {
+            setNovelTypo((cur) => normalizeNovelTypo({ ...cur, ...patch }));
+            stageRef.current?.openBook.setNovelTypo(patch);
+          }}
           onTurnPhysical={(dir) => stageRef.current?.openBook.turnPhysical(dir)}
           onJumpPage={(p) => stageRef.current?.openBook.jumpToPage(p)}
           onToggleRtl={() => void handlePatchPrefs(activeBook.id, { rtl: !activeBook.rtl })}

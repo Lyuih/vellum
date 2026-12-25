@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import type { BookRecord, PaperType } from '../types';
+import type { BookRecord, NovelTypo, PaperType } from '../types';
 import type { ReaderViewState } from '../engine/openBookEngine';
+import { TYPO_FONT_ORDER, TYPO_FONTS } from '../engine/novelTypeset';
 import { PAPER_PRESETS } from '../engine/paperMaterials';
 import { IconChevronLeft, IconChevronRight, IconLoupe, IconSpreadShift } from './Icons';
 
@@ -8,6 +9,8 @@ interface ComicTrayProps {
   book: BookRecord;
   state: ReaderViewState;
   loupeOn: boolean;
+  novelTypo?: NovelTypo;
+  onChangeNovelTypo?: (patch: Partial<NovelTypo>) => void;
   onTurnPhysical: (dir: 1 | -1) => void;
   onJumpPage: (page: number) => void;
   onToggleRtl: () => void;
@@ -23,6 +26,8 @@ export const ComicTray: React.FC<ComicTrayProps> = ({
   book,
   state,
   loupeOn,
+  novelTypo,
+  onChangeNovelTypo,
   onTurnPhysical,
   onJumpPage,
   onToggleRtl,
@@ -31,7 +36,7 @@ export const ComicTray: React.FC<ComicTrayProps> = ({
   onToggleLoupe,
   onResetZoom,
 }) => {
-  const [popover, setPopover] = useState<'none' | 'goto' | 'paper'>('none');
+  const [popover, setPopover] = useState<'none' | 'goto' | 'paper' | 'typo'>('none');
   const activePage = state.rtl
     ? (state.rightPage ?? state.leftPage ?? 1)
     : (state.leftPage ?? state.rightPage ?? 1);
@@ -76,6 +81,98 @@ export const ComicTray: React.FC<ComicTrayProps> = ({
             className="page-slider"
           />
           <div className="popover-hint">{state.rtl ? '← 滑向左端向后翻阅（右开）' : '滑向右端向后翻阅（左开） →'}</div>
+        </div>
+      )}
+
+      {popover === 'typo' && book.kind === 'novel' && novelTypo && onChangeNovelTypo && (
+        <div className="tray-popover typo-popover">
+          <div className="popover-head">
+            <span>实体书排版</span>
+            <strong>{Math.round(novelTypo.size * 100)}%</strong>
+          </div>
+
+          <div className="typo-row">
+            <span className="typo-label">字体</span>
+            <div className="typo-seg">
+              {TYPO_FONT_ORDER.map((fk) => (
+                <button
+                  key={fk}
+                  type="button"
+                  className={novelTypo.font === fk ? 'typo-chip active' : 'typo-chip'}
+                  onClick={() => onChangeNovelTypo({ font: fk })}
+                >
+                  {TYPO_FONTS[fk].zhLabel}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="typo-row">
+            <span className="typo-label">字号</span>
+            <div className="typo-seg">
+              <button
+                type="button"
+                className="typo-chip"
+                onClick={() => onChangeNovelTypo({ size: Math.max(0.78, +(novelTypo.size - 0.08).toFixed(2)) })}
+              >
+                A−
+              </button>
+              <button
+                type="button"
+                className="typo-chip"
+                onClick={() => onChangeNovelTypo({ size: 1.0 })}
+              >
+                标准
+              </button>
+              <button
+                type="button"
+                className="typo-chip"
+                onClick={() => onChangeNovelTypo({ size: Math.min(1.42, +(novelTypo.size + 0.08).toFixed(2)) })}
+              >
+                A+
+              </button>
+            </div>
+          </div>
+
+          <div className="typo-row">
+            <span className="typo-label">行距</span>
+            <div className="typo-seg">
+              {[
+                { label: '紧凑', val: 1.48 },
+                { label: '适中', val: 1.66 },
+                { label: '舒朗', val: 1.86 },
+              ].map((opt) => (
+                <button
+                  key={opt.label}
+                  type="button"
+                  className={Math.abs(novelTypo.leading - opt.val) < 0.08 ? 'typo-chip active' : 'typo-chip'}
+                  onClick={() => onChangeNovelTypo({ leading: opt.val })}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="typo-row">
+            <span className="typo-label">留白</span>
+            <div className="typo-seg">
+              {[
+                { label: '窄', val: 0.84 },
+                { label: '标准', val: 1.0 },
+                { label: '宽', val: 1.18 },
+              ].map((opt) => (
+                <button
+                  key={opt.label}
+                  type="button"
+                  className={Math.abs(novelTypo.margin - opt.val) < 0.08 ? 'typo-chip active' : 'typo-chip'}
+                  onClick={() => onChangeNovelTypo({ margin: opt.val })}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
         </div>
       )}
 
@@ -142,25 +239,39 @@ export const ComicTray: React.FC<ComicTrayProps> = ({
 
         <span className="tray-sep" />
 
-        {/* RTL / LTR reading direction */}
-        <button
-          type="button"
-          className="tray-pill"
-          onClick={onToggleRtl}
-          title={state.rtl ? '当前：右开日漫翻页（点击切换左开）' : '当前：左开翻页（点击切换右开日漫）'}
-        >
-          {state.rtl ? 'R ← L' : 'L → R'}
-        </button>
+        {book.kind === 'novel' && novelTypo && onChangeNovelTypo ? (
+          <button
+            type="button"
+            className={popover === 'typo' ? 'tray-pill active' : 'tray-pill'}
+            onClick={() => setPopover(popover === 'typo' ? 'none' : 'typo')}
+            title="字体、字号、行距与页边距排版"
+          >
+            <span>Aa</span>
+            <span className="tray-label-sm">排版</span>
+          </button>
+        ) : (
+          <>
+            {/* RTL / LTR reading direction */}
+            <button
+              type="button"
+              className="tray-pill"
+              onClick={onToggleRtl}
+              title={state.rtl ? '当前：右开日漫翻页（点击切换左开）' : '当前：左开翻页（点击切换右开日漫）'}
+            >
+              {state.rtl ? 'R ← L' : 'L → R'}
+            </button>
 
-        {/* Spread offset shift (fixes split double-page spreads in 1 click) */}
-        <button
-          type="button"
-          className="tray-btn"
-          onClick={onShiftSpreadOffset}
-          title={`跨页错位校准（当前起页=${state.spreadOffset}，点击切换奇偶对齐）`}
-        >
-          <IconSpreadShift size={16} />
-        </button>
+            {/* Spread offset shift (fixes split double-page spreads in 1 click) */}
+            <button
+              type="button"
+              className="tray-btn"
+              onClick={onShiftSpreadOffset}
+              title={`跨页错位校准（当前起页=${state.spreadOffset}，点击切换奇偶对齐）`}
+            >
+              <IconSpreadShift size={16} />
+            </button>
+          </>
+        )}
 
         {/* Paper stock picker */}
         <button

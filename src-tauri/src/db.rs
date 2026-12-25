@@ -299,6 +299,27 @@ impl LibraryDb {
         Ok(Some(cur))
     }
 
+    pub fn update_novel_pagination(
+        &self,
+        book_id: &str,
+        page_count: usize,
+        outline: &[OutlineItem],
+    ) -> Result<Option<BookRecord>, String> {
+        let Some(mut cur) = self.get_book(book_id)? else {
+            return Ok(None);
+        };
+        cur.page_count = page_count.max(1);
+        cur.outline = outline.to_vec();
+        let outline_json = serde_json::to_string(&cur.outline).unwrap_or_else(|_| "[]".into());
+        self.conn
+            .execute(
+                "UPDATE books SET page_count=?1, outline_json=?2 WHERE id=?3",
+                params![cur.page_count as i64, outline_json, cur.id],
+            )
+            .map_err(|e| format!("update novel pagination: {e}"))?;
+        Ok(Some(cur))
+    }
+
     pub fn list_bookmarks(&self, book_id: &str) -> Result<Vec<BookmarkRecord>, String> {
         let mut stmt = self
             .conn
