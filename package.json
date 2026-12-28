@@ -1,7 +1,7 @@
 {
   "name": "vellum-client",
   "private": true,
-  "version": "0.1.1",
+  "version": "0.1.2",
   "type": "module",
   "scripts": {
     "sync:pdfjs": "node scripts/sync-pdfjs-assets.mjs",
