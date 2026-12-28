@@ -4,6 +4,7 @@ use walkdir::WalkDir;
 use crate::db::LibraryDb;
 use crate::formats::comic::{scan_cbz_archive, scan_image_folder};
 use crate::formats::epub::scan_epub_file;
+use crate::formats::mobi::scan_mobi_file;
 use crate::formats::{
     hash_file_id, hash_image_dir_id, is_hidden_segment, is_image_ext, nat_path_cmp, now_ms, pretty_stem_from_name,
 };
@@ -89,7 +90,7 @@ fn import_single_file(
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if !matches!(ext.as_str(), "cbz" | "zip" | "epub" | "txt" | "md" | "pdf") {
+    if !matches!(ext.as_str(), "cbz" | "zip" | "epub" | "mobi" | "azw3" | "txt" | "md" | "pdf") {
         return Err(format!("Unsupported file type: .{ext}"));
     }
 
@@ -111,6 +112,7 @@ fn import_single_file(
     let scanned = match ext.as_str() {
         "cbz" | "zip" => scan_cbz_archive(&managed_path, &book_id, &original_name, covers_dir),
         "epub" => scan_epub_file(&managed_path, &book_id, &original_name, covers_dir),
+        "mobi" | "azw3" => scan_mobi_file(&managed_path, &book_id, &original_name, covers_dir),
         "txt" | "md" => scan_generic_book(&managed_path, &book_id, &original_name, "novel", &ext),
         "pdf" => scan_generic_book(&managed_path, &book_id, &original_name, "pdf", "pdf"),
         _ => unreachable!(),
@@ -231,7 +233,7 @@ pub fn import_paths_into_library(
                         .and_then(|e| e.to_str())
                         .unwrap_or("")
                         .to_ascii_lowercase();
-                    if matches!(ext.as_str(), "cbz" | "zip" | "epub" | "txt" | "md" | "pdf") {
+                    if matches!(ext.as_str(), "cbz" | "zip" | "epub" | "mobi" | "azw3" | "txt" | "md" | "pdf") {
                         found_any = true;
                         handle_outcome(import_single_file(db, ep, library_dir, covers_dir));
                     }

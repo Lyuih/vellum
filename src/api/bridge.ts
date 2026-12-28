@@ -114,7 +114,7 @@ export async function pickAndUploadFiles(): Promise<{ snapshot: LibrarySnapshot;
   const selected = await open({
     multiple: true,
     title: '上传漫画或书籍文件到 Vellum 书库',
-    filters: [{ name: 'Books & Comics', extensions: ['cbz', 'zip', 'epub', 'txt', 'md', 'pdf'] }],
+    filters: [{ name: 'Books & Comics', extensions: ['cbz', 'zip', 'epub', 'mobi', 'azw3', 'txt', 'md', 'pdf'] }],
   });
   if (!selected) return null;
   const paths = Array.isArray(selected) ? selected : [selected];

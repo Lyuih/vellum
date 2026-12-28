@@ -14,7 +14,7 @@ Place **comics, novels, and PDFs** together on one 3D European oak bookshelf, wh
 
 ### 1. Self-Managed Offline Personal Library
 - **Direct upload, zero folder-watching headaches**: Upload book files, import comic image folders, or drag and drop files/folders straight onto the window.
-- **Supported formats**: `CBZ`, `ZIP`, comic image folders, `EPUB` (auto-classified into Comic EPUB vs. reflowable Novel EPUB), `TXT`, `MD`, and `PDF` (auto-classified into scanned Comic PDF vs. text/document PDF).
+- **Supported formats**: `CBZ`, `ZIP`, comic image folders, `EPUB` (auto-classified into Comic EPUB vs. reflowable Novel EPUB), `MOBI` / `AZW3` (comics & manga), `TXT`, `MD`, and `PDF` (auto-classified into scanned Comic PDF vs. text/document PDF).
 - **Content-hash deduplication & managed storage**: Imported books are copied into Vellum's managed app library with cached JPEG covers and a local SQLite index—moving or deleting original files won't break your shelf, and deleting a book safely cleans up its managed copy.
 
 ### 2. Tactile 3D Book Craft & Physical Page Turning
@@ -149,7 +149,7 @@ Installers are emitted to `src-tauri/target/release/bundle/`.
 - [x] Self-managed offline library (upload, folder import, drag-and-drop, content-hash dedup)
 - [x] 3D oak bookshelf with distinct paperback & hardcover bindings
 - [x] Physical paper shader, 3 light moods, 240Hz page turning & real-time 2D soft shadows
-- [x] Full comic support (CBZ, ZIP, image folders, Comic EPUB, scanned Comic PDF)
+- [x] Full comic support (CBZ, ZIP, image folders, Comic EPUB, Comic MOBI / AZW3, scanned Comic PDF)
 - [x] Full novel support (EPUB 2/3, TXT, MD typesetting & live reflow)
 - [ ] Full-text search & inline text highlights / annotations
 - [ ] Cross-platform macOS / Linux builds & automated GitHub Actions releases

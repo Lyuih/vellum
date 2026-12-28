@@ -718,7 +718,7 @@ export const App: React.FC = () => {
                 <span>导入漫画文件夹</span>
               </button>
             </div>
-            <div className="empty-sub">支持 CBZ / ZIP / 图片文件夹 / EPUB / TXT / PDF，也可直接拖入窗口</div>
+            <div className="empty-sub">支持 CBZ / ZIP / 图片文件夹 / EPUB / MOBI / TXT / PDF，也可直接拖入窗口</div>
           </div>
         </div>
       )}

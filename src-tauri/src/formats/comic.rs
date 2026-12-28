@@ -540,6 +540,9 @@ pub fn build_comic_epub_record(
 
 /// Stream a single source image's raw bytes + MIME type on demand for the `vellum://` protocol.
 pub fn read_comic_source_bytes(book: &BookRecord, src_name: &str) -> Result<(Vec<u8>, &'static str), String> {
+    if book.format == "mobi" || book.format == "azw3" || src_name.starts_with("mobi:") {
+        return crate::formats::mobi::read_mobi_record_bytes(Path::new(&book.path), src_name);
+    }
     let mime = mime_for_name(src_name);
     if book.format == "folder" {
         let full = Path::new(&book.path).join(src_name);

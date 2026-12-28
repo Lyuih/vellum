@@ -1,5 +1,6 @@
 pub mod comic;
 pub mod epub;
+pub mod mobi;
 
 use std::cmp::Ordering;
 use std::fs::File;

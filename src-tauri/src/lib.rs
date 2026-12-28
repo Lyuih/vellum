@@ -652,4 +652,167 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    fn build_mock_mobi_bytes(
+        title_utf8: &str,
+        author_utf8: &str,
+        encryption: u16,
+        html_bytes: &[u8],
+        images: &[Vec<u8>],
+        cover_offset: Option<u32>,
+        thumb_offset: Option<u32>,
+        resc_xml: Option<&str>,
+    ) -> Vec<u8> {
+        let mut records: Vec<Vec<u8>> = Vec::new();
+        let first_image_index: u32 = 2; // rec0 = header, rec1 = HTML text, rec2.. = images
+        let kf8_boundary = resc_xml.map(|_| first_image_index + images.len() as u32);
+
+        // Build EXTH block
+        let mut exth = Vec::new();
+        let mut exth_entries: Vec<(u32, Vec<u8>)> = vec![
+            (503, title_utf8.as_bytes().to_vec()),
+            (100, author_utf8.as_bytes().to_vec()),
+        ];
+        if let Some(c) = cover_offset {
+            exth_entries.push((201, c.to_be_bytes().to_vec()));
+        }
+        if let Some(t) = thumb_offset {
+            exth_entries.push((203, t.to_be_bytes().to_vec()));
+        }
+        if let Some(b) = kf8_boundary {
+            exth_entries.push((121, b.to_be_bytes().to_vec()));
+        }
+        let exth_payload_len: usize = exth_entries.iter().map(|(_, v)| 8 + v.len()).sum();
+        exth.extend_from_slice(b"EXTH");
+        exth.extend_from_slice(&((12 + exth_payload_len) as u32).to_be_bytes());
+        exth.extend_from_slice(&(exth_entries.len() as u32).to_be_bytes());
+        for (ty, val) in exth_entries {
+            exth.extend_from_slice(&ty.to_be_bytes());
+            exth.extend_from_slice(&((8 + val.len()) as u32).to_be_bytes());
+            exth.extend_from_slice(&val);
+        }
+
+        // Build Record 0 (16-byte PalmDOC + 232-byte MOBI header + EXTH)
+        let mut rec0 = vec![0u8; 16 + 232];
+        rec0[0..2].copy_from_slice(&1u16.to_be_bytes()); // uncompressed text
+        rec0[4..8].copy_from_slice(&(html_bytes.len() as u32).to_be_bytes());
+        rec0[8..10].copy_from_slice(&1u16.to_be_bytes()); // 1 text record
+        rec0[10..12].copy_from_slice(&4096u16.to_be_bytes());
+        rec0[12..14].copy_from_slice(&encryption.to_be_bytes());
+        rec0[16..20].copy_from_slice(b"MOBI");
+        rec0[20..24].copy_from_slice(&232u32.to_be_bytes());
+        rec0[28..32].copy_from_slice(&65001u32.to_be_bytes()); // UTF-8
+        rec0[108..112].copy_from_slice(&first_image_index.to_be_bytes());
+        rec0[128..132].copy_from_slice(&0x40u32.to_be_bytes()); // EXTH present
+        rec0.extend_from_slice(&exth);
+
+        records.push(rec0);
+        records.push(html_bytes.to_vec());
+        for im in images {
+            records.push(im.clone());
+        }
+        if let Some(xml) = resc_xml {
+            records.push(b"BOUNDARY".to_vec());
+            let mut resc = b"RESC".to_vec();
+            resc.extend_from_slice(xml.as_bytes());
+            records.push(resc);
+        }
+
+        // Assemble PalmDB container
+        let mut out = vec![0u8; 78 + records.len() * 8];
+        out[0..10].copy_from_slice(b"Comic_Test");
+        out[60..68].copy_from_slice(b"BOOKMOBI");
+        out[76..78].copy_from_slice(&(records.len() as u16).to_be_bytes());
+
+        let mut cur_off = out.len() as u32;
+        for (i, rec) in records.iter().enumerate() {
+            let entry_pos = 78 + i * 8;
+            out[entry_pos..entry_pos + 4].copy_from_slice(&cur_off.to_be_bytes());
+            cur_off += rec.len() as u32;
+        }
+        for rec in records {
+            out.extend_from_slice(&rec);
+        }
+        out
+    }
+
+    #[test]
+    fn test_mobi_comic_import_spread_ordering_and_drm() {
+        let root = std::env::temp_dir().join(format!("vellum_mobi_comic_test_{}", now_ms()));
+        let managed_lib = root.join("library");
+        let covers_dir = root.join("covers");
+        std::fs::create_dir_all(&managed_lib).unwrap();
+        std::fs::create_dir_all(&covers_dir).unwrap();
+
+        // Images relative to first_image_index:
+        //  0: Page 2 (portrait)
+        //  1: Tiny cover thumbnail (thumb_offset = 1 -> MUST be excluded!)
+        //  2: Cover (cover_offset = 2 -> MUST be moved to index 0!)
+        //  3: Page 1 (portrait, referenced first in HTML recindex="00004")
+        //  4: Wide double-page spread (360x240 -> MUST split into RTL right + left!)
+        let imgs = vec![
+            make_png_bytes(180, 260, [242, 240, 236]),
+            make_png_bytes(60, 80, [40, 60, 120]),
+            make_png_bytes(180, 260, [45, 70, 130]),
+            make_png_bytes(180, 260, [240, 238, 234]),
+            make_png_bytes(360, 240, [235, 235, 232]),
+        ];
+        let html = br#"<html><body><img recindex="00004"/><img recindex="00001"/><img recindex="00005"/></body></html>"#;
+        let resc = r#"<package><spine page-progression-direction="rtl"/></package>"#;
+
+        let mobi_path = root.join("电锯人_01.mobi");
+        std::fs::write(
+            &mobi_path,
+            build_mock_mobi_bytes("电锯人 01", "藤本树", 0, html, &imgs, Some(2), Some(1), Some(resc)),
+        )
+        .unwrap();
+
+        // Also test a DRM-encrypted MOBI (must be rejected cleanly, not crash)
+        let drm_path = root.join("locked.mobi");
+        std::fs::write(
+            &drm_path,
+            build_mock_mobi_bytes("Locked", "", 2, html, &imgs, Some(2), Some(1), None),
+        )
+        .unwrap();
+
+        let db = LibraryDb::open(&root.join("library.sqlite")).unwrap();
+        let rep = import_paths_into_library(
+            &db,
+            &[
+                mobi_path.to_string_lossy().to_string(),
+                drm_path.to_string_lossy().to_string(),
+            ],
+            &managed_lib,
+            &covers_dir,
+        )
+        .unwrap();
+        assert_eq!(rep.added, 1);
+        assert_eq!(rep.failed, 1);
+
+        let book = db.list_books().unwrap().pop().unwrap();
+        assert_eq!(book.kind, "comic");
+        assert_eq!(book.format, "mobi");
+        assert_eq!(book.title, "电锯人 01");
+        assert_eq!(book.author, "藤本树");
+        assert_eq!(book.rtl, true);
+        assert!(book.has_cover);
+        // 4 real comic images (thumb skipped): Cover + Page1 + Page2 + WideSpread(2 pages) = 5 virtual pages!
+        assert_eq!(book.page_count, 5);
+
+        let srcs = db.get_book_sources(&book.id).unwrap();
+        assert_eq!(srcs.len(), 4);
+        // Order must be: Cover (abs rec 4), HTML first recindex 4 -> abs rec 5, recindex 1 -> abs rec 2, wide spread -> abs rec 6
+        assert_eq!(srcs[0].name, "mobi:4:png");
+        assert_eq!(srcs[1].name, "mobi:5:png");
+        assert_eq!(srcs[2].name, "mobi:2:png");
+        assert_eq!(srcs[3].name, "mobi:6:png");
+        assert!(srcs[3].wide);
+
+        // Verify O(1) record streaming returns valid PNG bytes
+        let (bytes, mime) = read_comic_source_bytes(&book, &srcs[0].name).unwrap();
+        assert_eq!(mime, "image/png");
+        assert_eq!(bytes, imgs[2]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
