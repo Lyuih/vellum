@@ -350,6 +350,8 @@ fn handle_vellum_protocol(app: &tauri::AppHandle, req: &Request<Vec<u8>>) -> Res
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .register_uri_scheme_protocol("vellum", |ctx, req| {
             handle_vellum_protocol(ctx.app_handle(), &req)
         })

@@ -28,9 +28,21 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "createUpdaterArtifacts": true,
     "icon": [
       "icons/icon.png",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDlDRjg5MDY3NjNBREIwMUIKUldRYnNLMWpaNUQ0blBvVlJJb3BFRDVrZ2Z1c3RXSTA1V2RKYkFkK1I2cmpQNU1TNVZHUWhoSW4K",
+      "endpoints": [
+        "https://github.com/Lyuih/vellum/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }

@@ -9,6 +9,7 @@ src-tauri/gen/
 
 # Logs & OS clutter
 *.log
+*.key
 .DS_Store
 Thumbs.db
 *.sqlite

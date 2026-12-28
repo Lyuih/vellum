@@ -25,6 +25,14 @@ import {
   updateBookPrefs,
   updateBookProgress,
 } from './api/bridge';
+import {
+  checkForAppUpdate,
+  getAppVersion,
+  installAppUpdate,
+  releaseUpdateHandle,
+  type AvailableUpdate,
+  type UpdateProgress,
+} from './api/updater';
 import { loadSavedNovelTypo, normalizeNovelTypo } from './engine/novelTypeset';
 import { analyzePdfBook, needsPdfAnalysis } from './engine/pdfEngine';
 import { StageController } from './engine/stageController';
@@ -35,11 +43,14 @@ import {
   IconArrowLeft,
   IconBookmark,
   IconBookOpen,
+  IconClose,
+  IconDownload,
   IconFilePlus,
   IconFolderPlus,
   IconLamp,
   IconList,
   IconMoon,
+  IconRefresh,
   IconSearch,
   IconSliders,
   IconSun,
@@ -84,8 +95,15 @@ export const App: React.FC = () => {
   const [importing, setImporting] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [novelTypo, setNovelTypo] = useState<NovelTypo>(() => loadSavedNovelTypo());
+  const [appVersion, setAppVersion] = useState<string>('');
+  const [pendingUpdate, setPendingUpdate] = useState<AvailableUpdate | null>(null);
+  const [updateCardOpen, setUpdateCardOpen] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
   const chromeTimerRef = useRef<number | null>(null);
   const pdfJobsRef = useRef<Map<string, Promise<BookRecord | null>>>(new Map());
+  const pendingUpdateRef = useRef<AvailableUpdate | null>(null);
+  pendingUpdateRef.current = pendingUpdate;
 
   const isTauri = isTauriRuntime();
   const inReader = !!activePayload;
@@ -288,6 +306,79 @@ export const App: React.FC = () => {
       unlistenDrop?.();
     };
   }, [showToast]);
+
+  // Silent startup update check (2.5s after launch, never blocks library load or reading)
+  useEffect(() => {
+    let alive = true;
+    void getAppVersion().then((v) => {
+      if (alive) setAppVersion(v);
+    });
+    if (!isTauri) {
+      return () => {
+        alive = false;
+      };
+    }
+
+    const timer = window.setTimeout(() => {
+      checkForAppUpdate()
+        .then((avail) => {
+          if (!alive) {
+            void releaseUpdateHandle(avail);
+            return;
+          }
+          if (avail) {
+            setPendingUpdate(avail);
+            setUpdateCardOpen(true);
+          }
+        })
+        .catch(() => {
+          // Offline or GitHub unreachable: ignore silently on automatic startup check
+        });
+    }, 2500);
+
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+      void releaseUpdateHandle(pendingUpdateRef.current);
+    };
+  }, [isTauri]);
+
+  const handleManualUpdateCheck = useCallback(async () => {
+    if (!isTauri) {
+      showToast('应用内自动更新仅在桌面客户端中可用');
+      return;
+    }
+    if (pendingUpdate) {
+      setUpdateCardOpen((v) => !v);
+      return;
+    }
+    if (checkingUpdate) return;
+    setCheckingUpdate(true);
+    try {
+      const avail = await checkForAppUpdate();
+      if (avail) {
+        setPendingUpdate(avail);
+        setUpdateCardOpen(true);
+      } else {
+        showToast(appVersion ? `当前已是最新版本 (v${appVersion})` : '当前已是最新版本');
+      }
+    } catch (err) {
+      showToast(`检查更新失败：${String(err)}`);
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, [appVersion, checkingUpdate, isTauri, pendingUpdate, showToast]);
+
+  const handleInstallUpdate = useCallback(async () => {
+    if (!pendingUpdate || updateProgress) return;
+    setUpdateProgress({ phase: 'downloading', downloaded: 0, total: null, percent: 0 });
+    try {
+      await installAppUpdate(pendingUpdate, (p) => setUpdateProgress(p));
+    } catch (err) {
+      setUpdateProgress(null);
+      showToast(`更新下载或安装失败：${String(err)}`);
+    }
+  }, [pendingUpdate, showToast, updateProgress]);
 
   // Sync filtered books onto 3D shelf
   useEffect(() => {
@@ -601,6 +692,22 @@ export const App: React.FC = () => {
                   onChange={(e) => setSearch(e.target.value)}
                 />
               </div>
+              <button
+                type="button"
+                className={updateCardOpen ? 'icon-btn update-badge-btn active' : 'icon-btn update-badge-btn'}
+                onClick={() => void handleManualUpdateCheck()}
+                disabled={checkingUpdate}
+                title={
+                  pendingUpdate
+                    ? `发现新版本 v${pendingUpdate.version}（点击查看并一键更新）`
+                    : appVersion
+                      ? `Vellum v${appVersion} · 检查更新`
+                      : '检查更新'
+                }
+              >
+                {checkingUpdate ? <IconRefresh size={16} className="spin" /> : <IconDownload size={16} />}
+                {pendingUpdate && <span className="update-dot" />}
+              </button>
               <button type="button" className="icon-btn" onClick={cycleMood} title={moodTitle}>
                 <MoodIcon size={17} />
               </button>
@@ -647,6 +754,22 @@ export const App: React.FC = () => {
                 title={isBookmarked ? '取消书签 (B)' : '夹入书签 (B)'}
               >
                 <IconBookmark size={16} filled={isBookmarked} />
+              </button>
+              <button
+                type="button"
+                className={updateCardOpen ? 'icon-btn update-badge-btn active' : 'icon-btn update-badge-btn'}
+                onClick={() => void handleManualUpdateCheck()}
+                disabled={checkingUpdate}
+                title={
+                  pendingUpdate
+                    ? `发现新版本 v${pendingUpdate.version}（点击查看并一键更新）`
+                    : appVersion
+                      ? `Vellum v${appVersion} · 检查更新`
+                      : '检查更新'
+                }
+              >
+                {checkingUpdate ? <IconRefresh size={16} className="spin" /> : <IconDownload size={16} />}
+                {pendingUpdate && <span className="update-dot" />}
               </button>
               <button type="button" className="icon-btn" onClick={cycleMood} title={moodTitle}>
                 <MoodIcon size={17} />
@@ -779,7 +902,7 @@ export const App: React.FC = () => {
           <div className="drop-card">
             <IconUpload size={28} />
             <strong>松开鼠标，将书籍加入 Vellum 书库</strong>
-            <span>支持 CBZ / ZIP / 图片文件夹 / EPUB / TXT / PDF</span>
+            <span>支持 CBZ / ZIP / 图片文件夹 / EPUB / MOBI / TXT / PDF</span>
           </div>
         </div>
       )}
@@ -795,6 +918,60 @@ export const App: React.FC = () => {
       >
         <canvas ref={loupeCanvasRef} width={392} height={392} />
       </div>
+
+      {/* In-App Update Card (Shelf Mode) */}
+      {!inReader && updateCardOpen && pendingUpdate && (
+        <div className="update-card" role="dialog" aria-label="发现新版本">
+          <div className="update-card-head">
+            <div>
+              <strong>发现新版本 v{pendingUpdate.version}</strong>
+              <span className="update-sub">当前版本 v{pendingUpdate.currentVersion}</span>
+            </div>
+            {!updateProgress && (
+              <button
+                type="button"
+                className="icon-btn icon-btn-sm"
+                onClick={() => setUpdateCardOpen(false)}
+                title="稍后提醒"
+              >
+                <IconClose size={14} />
+              </button>
+            )}
+          </div>
+
+          {pendingUpdate.notes && <div className="update-notes">{pendingUpdate.notes}</div>}
+
+          {updateProgress ? (
+            <div className="update-progress-wrap">
+              <div className="update-progress-text">
+                <span>
+                  {updateProgress.phase === 'installing'
+                    ? '校验完成，正在安装并重启…'
+                    : `正在下载更新包… ${updateProgress.percent !== null ? `${updateProgress.percent}%` : ''}`}
+                </span>
+                {updateProgress.total ? (
+                  <span>
+                    {(updateProgress.downloaded / 1048576).toFixed(1)} / {(updateProgress.total / 1048576).toFixed(1)} MB
+                  </span>
+                ) : null}
+              </div>
+              <div className="update-progress-track">
+                <div className="update-progress-bar" style={{ width: `${updateProgress.percent ?? 18}%` }} />
+              </div>
+            </div>
+          ) : (
+            <div className="update-actions">
+              <button type="button" className="btn" onClick={() => setUpdateCardOpen(false)}>
+                稍后再说
+              </button>
+              <button type="button" className="btn btn-primary" onClick={() => void handleInstallUpdate()}>
+                <IconDownload size={14} />
+                <span>立即更新并重启</span>
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       {toast && <div className="toast">{toast}</div>}
     </div>

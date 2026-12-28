@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "sync:pdfjs": "node scripts/sync-pdfjs-assets.mjs",
+    "gen:latest": "node scripts/generate-latest-json.mjs",
     "dev": "node scripts/sync-pdfjs-assets.mjs && vite",
     "build": "node scripts/sync-pdfjs-assets.mjs && tsc && vite build",
     "preview": "vite preview",
@@ -13,6 +14,8 @@
   "dependencies": {
     "@tauri-apps/api": "^2.2.0",
     "@tauri-apps/plugin-dialog": "^2.2.0",
+    "@tauri-apps/plugin-process": "^2.4.0",
+    "@tauri-apps/plugin-updater": "^2.14.1",
     "pdfjs-dist": "^6.5.438",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
